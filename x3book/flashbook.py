@@ -191,6 +191,11 @@ def cover_jpeg(meta, W=528):
     return buf.getvalue()
 
 
+def display_title(meta):
+    """Name shown by reading apps: main title (before the first " - " / " – ") + " - Flashbook"."""
+    return "%s - Flashbook" % re.split(r" [-–] ", meta["title"], maxsplit=1)[0].strip()
+
+
 def ascii_name(s):
     s = unicodedata.normalize("NFD", s.replace("Đ", "D").replace("đ", "d"))
     s = re.sub(r"[^\w .,&()-]", "", "".join(c for c in s if not unicodedata.combining(c)))
@@ -208,7 +213,7 @@ def build(src, out, target="x3"):
     if not meta["read_minutes"]:
         meta["read_minutes"] = str(max(5, round(total / WPM / 5) * 5))
     lang = "vi"
-    title = "%s (Flashbook)" % meta["title"]
+    title = display_title(meta)
     files, toc = [], []
 
     center = "p" if std else "h4"
