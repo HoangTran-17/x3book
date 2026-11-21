@@ -252,7 +252,8 @@ def convert(pdf_path, cfg, out_path):
 
 
 def page(title, body, lang):
-    return ('<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE html>\n<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="%s">\n'
+    # EPUB 2 package: no HTML5 DOCTYPE (EPUBCheck HTM-004), same as flashbook --target x3
+    return ('<?xml version="1.0" encoding="utf-8"?>\n<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="%s">\n'
             '<head><title>%s</title><link rel="stylesheet" type="text/css" href="../style.css"/></head>\n'
             '<body>\n%s\n</body>\n</html>\n') % (lang, esc(title), "\n".join(body))
 
