@@ -65,6 +65,18 @@ def build_parser():
     p.add_argument("-o", "--out", help='output EPUB (default: "<name> [X3].epub" next to the input)')
     p.add_argument("--plan", help="plan JSON applied in the tune step")
     _add_extras(p)
+
+    p = sub.add_parser("devices", help="sync books on a device with a manifest (dry-run by default), read X3 reading progress")
+    ds = p.add_subparsers(dest="dev_cmd", metavar="<diff|progress>")
+    q = ds.add_parser("diff", help="compare a device folder with the manifest; --apply copies / replaces / removes old versions")
+    q.add_argument("device", help="device name in the manifest")
+    q.add_argument("--manifest", required=True)
+    q.add_argument("--mount", help="override the mount point (drive letter changes between plugs)")
+    q.add_argument("--apply", action="store_true")
+    q.add_argument("--backup", default="_device_backup", help="where replaced / removed files are copied first")
+    q = ds.add_parser("progress", help="X3 SD card: chapter / page per book from .crosspoint/epub_<hash>/progress.bin (report only)")
+    q.add_argument("--manifest", required=True)
+    q.add_argument("--mount")
     return ap
 
 
@@ -111,4 +123,9 @@ def main(argv=None):
     elif a.cmd == "convert":
         from .convert import convert
         convert(a.src, a.out, a.plan, _extras(a))
+    elif a.cmd == "devices":
+        from .devices import run
+        if not a.dev_cmd:
+            ap.parse_args(["devices", "--help"])
+        return run(a)
     return 0
