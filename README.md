@@ -55,6 +55,11 @@ File mẫu nằm trong `examples/` (nhãn giả, không chứa nội dung sách)
   "split": [{"file": "text/a.xhtml", "before_id": "ch2"},
             {"file": "text/a.xhtml", "before_text": "CHAPTER THREE"}],
   "chapters_from": {"class": "chapter-heading", "heading_tag": "h2"},
+  "replace_text": [{"file": "note.xhtml", "old": "chuỗi nguyên văn", "new": "chuỗi mới"}],
+  "cjk_sources": true,
+  "char_map": {"℃": "°C"},
+  "tables": "list",
+  "strip_fonts": true,
   "pdf": {"...": "chỉ dùng khi nguồn là PDF"}
 }
 ```
@@ -62,12 +67,19 @@ File mẫu nằm trong `examples/` (nhãn giả, không chứa nội dung sách)
 - `relabel` / `drop`: đổi tên / bỏ mục trong `toc.ncx`. Nhãn không tìm thấy thì lệnh dừng với lỗi.
 - `split`: cắt một file tại `before_id` hoặc `before_text`.
 - `chapters_from`: dựng mục lục từ các đoạn tiêu đề có class cho trước.
+- `replace_text`: thay chuỗi nguyên văn trong file nội dung (bỏ `file` = mọi file). Không khớp file nào thì lệnh dừng với lỗi.
+- `cjk_sources`: trong `<div class="sources">`, bỏ chữ Hán / kana, giữ chữ Latin và link.
+- `char_map`: đổi ký tự mà font máy thiếu. Chỉ đụng text node; giá trị phải hợp lệ XML (`<` viết `&lt;`).
+- `tables`: `"list"` đổi mỗi hàng của bảng có chữ thành một `<p>` (`Tiêu đề cột: giá trị; ...`). Bảng có `rowspan` / `colspan` hoặc lồng nhau được giữ nguyên.
+- `strip_fonts`: như `--strip-fonts`.
+
+Thứ tự: `replace_text`, `cjk_sources`, `char_map`, `tables`, `strip_fonts`. Key lạ bị bỏ qua, kèm cảnh báo ở stderr.
 
 ### Tuỳ chọn bổ sung (mặc định tắt)
 
 Học từ `epub-to-xtc-converter` (xem [NOTICE](NOTICE)):
 
-- `--strip-fonts`: xoá font nhúng.
+- `--strip-fonts`: xoá font nhúng và khối `@font-face`.
 - `--clean-css`: xoá `float` / `position` / `flex` / `grid` / `transform` và `@font-face`.
 - `--convert-images`: GIF / WebP / BMP / TIFF -> JPEG baseline.
 - `--strip-data-uris`: thay `src="data:..."` bằng `#`.
@@ -117,6 +129,16 @@ x3book tune in.epub out.epub plan.json
 x3book check out.epub
 x3book convert book.azw3        # needs Calibre
 ```
+
+Plan keys for `tune` (all optional): `relabel`, `drop`, `split`, `chapters_from`, `pdf`, and
+
+- `replace_text`: exact-substring edits in content files (no `file` = all files). A rule with no match is an error.
+- `cjk_sources`: in `<div class="sources">`, drop CJK text, keep Latin text and links.
+- `char_map`: replace characters the device font lacks. Text nodes only; values must be XML-safe (`&lt;` for `<`).
+- `tables`: `"list"` turns each row of a text table into one `<p>`. Tables with `rowspan` / `colspan` or nested tables stay.
+- `strip_fonts`: same as `--strip-fonts` (removes embedded fonts and `@font-face` rules).
+
+They run in the order `replace_text`, `cjk_sources`, `char_map`, `tables`, `strip_fonts`. Unknown keys are ignored with a warning on stderr.
 
 Optional clean-ups, off by default (`--strip-fonts`, `--clean-css`, `--convert-images`, `--strip-data-uris`, `--epaper`) are re-implemented from
 [bigbag/epub-to-xtc-converter](https://github.com/bigbag/epub-to-xtc-converter) (MIT). See [NOTICE](NOTICE).

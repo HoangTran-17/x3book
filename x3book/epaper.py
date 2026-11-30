@@ -17,6 +17,7 @@ from PIL import Image
 from .core import CONTENT_RE, MAX_SIDE
 
 FONT_RE = re.compile(r"\.(ttf|otf|woff2?)$", re.I)
+FONT_FACE_RE = re.compile(r"@font-face\s*\{[^}]*\}[ \t]*\r?\n?", re.I)
 CONVERT_RE = re.compile(r"\.(gif|webp|bmp|tiff?)$", re.I)
 
 
@@ -97,6 +98,18 @@ def strip_fonts(book):
         book.order.remove(n)
         del book.data[n]
         _drop_manifest_item(book, n)
+    # a rule left behind would point at a deleted file
+    for name in book.order:
+        if name.lower().endswith(".css"):
+            old = book.data[name].decode("utf8")
+            new = FONT_FACE_RE.sub("", old)
+        elif CONTENT_RE.search(name):
+            old = book.data[name].decode("utf8")
+            new = re.sub(r"<style\b.*?</style>", lambda m: FONT_FACE_RE.sub("", m.group(0)), old, flags=re.S | re.I)
+        else:
+            continue
+        if new != old:
+            book.data[name] = new.encode("utf8")
     return len(gone)
 
 

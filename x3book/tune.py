@@ -11,20 +11,29 @@ Plan (all keys optional), paths are relative to the OPF directory:
   {"relabel": {"old TOC label": "new label"},
    "drop":    ["TOC label to remove; its children move up one level"],
    "split":   [{"file": "a.html", "before_id": "x"} | {"file": "a.html", "before_text": "prefix"}],
-   "chapters_from": {"class": "block_", "heading_tag": "h2"}}
+   "chapters_from": {"class": "block_", "heading_tag": "h2"},
+   "replace_text": [{"file": "note.xhtml", "old": "exact source text", "new": "..."}],
+   "cjk_sources": true,        # <div class="sources">: drop CJK runs, keep Latin text and links
+   "char_map": {"℃": "°C"},  # text nodes only; "new" must be XML-safe (&lt; for <)
+   "tables": "list",           # <table> with text -> one <p> per row, "Header: value; ..."
+   "strip_fonts": true}        # same as --strip-fonts
+Unknown keys are ignored with a warning on stderr.
 
 Why: the footer shows the FIRST TOC entry that points at the current spine file
 (crossvi lib/Epub/Epub/BookMetadataCache.cpp:741-742), so every chapter needs its own
 file and a meaningful label. Progressive JPEG decodes at 1/8 resolution
 (JpegToFramebufferConverter.cpp:433-465).
 """
+import collections
 import copy
+import dataclasses
 import html
 import io
 import json
 import os
 import posixpath
 import re
+import sys
 import tempfile
 
 from lxml import etree
@@ -110,6 +119,160 @@ def fix_layout_tables(book):
                 return m.group(0)
             n += 1
             return "<div>" + "".join(re.findall(r"<img\b[^>]*>", m.group(0))) + "</div>"
+
+        t = re.sub(r"<table\b.*?</table>", sub, s, flags=re.S)
+        if t != s:
+            book.data[name] = t.encode("utf8")
+    return n
+
+
+# ---------------- opt-in plan edits ----------------
+CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]+")  # kana + ideographs
+
+
+def replace_text(book, rules):
+    """Exact-substring edits; a rule that matches nothing aborts, so a stale plan fails loudly."""
+    for r in rules:
+        hit = 0
+        for name in book.order:
+            if not CONTENT_RE.search(name) or ("file" in r and posixpath.basename(name) != r["file"]):
+                continue
+            s = book.data[name].decode("utf8")
+            if r["old"] in s:
+                book.data[name] = s.replace(r["old"], r["new"]).encode("utf8")
+                hit += 1
+        if not hit:
+            raise SystemExit("replace_text: no match for %r" % r["old"])
+    return len(rules)
+
+
+def clean_source_paragraph(p, stats):
+    # anchors and entities hold ";" and must not be split or edited
+    atoms = []
+
+    def stash(m):
+        atoms.append(m.group(0))
+        return "\x00%d\x00" % (len(atoms) - 1)
+
+    s = re.sub(r"<a\b.*?</a>|&#?\w+;", stash, p, flags=re.S)
+    out = []
+    for item in re.split(r"\s*[;；]\s*", s):
+        if not item.strip():
+            continue
+        if not CJK_RE.search(item):
+            out.append(item.strip())
+            continue
+        item = re.sub(r"(?<=[A-Za-z]) 等(?![㐀-鿿])", " et al.", item)  # Chinese "et al."
+        # a bracketed note with Chinese in it loses its meaning once the Chinese is gone: drop the
+        # whole group, but keep any link inside
+        for _ in range(3):
+            item = re.sub(r"[（(]([^（）()]*)[）)]", lambda m: m.group(0) if not CJK_RE.search(m.group(1)) else " " + " ".join(
+                t for t in re.findall(r"\x00\d+\x00", m.group(1)) if atoms[int(t.strip("\x00"))].startswith("<a")) + " ", item)
+        rest = CJK_RE.sub(" ", item)
+        # too little Latin text left means the citation was a Chinese title: keep only its links
+        if len(re.findall(r"[A-Za-z]{3,}", re.sub(r"\x00\d+\x00", " ", rest))) >= 4:
+            rest = re.sub(r"[「『（(]\s*[」』）)]", "", rest)
+            rest = re.sub(r"[：，、；。]\s*(?=[：，、；。.]|$)", "", rest)
+            rest = re.sub(r"^[\s.,:：，、。]+", "", rest)
+            rest = re.sub(r"\(\s*[,，、]\s*", "(", re.sub(r"\s+([,，、;.])", r"\1", rest))
+            rest = re.sub(r"\(\s+", "(", re.sub(r"\s+\)", ")", re.sub(r"\s{2,}", " ", rest))).strip()
+            out.append(rest)
+            stats["kept"] += 1
+            continue
+        links = [atoms[int(i)] for i in re.findall(r"\x00(\d+)\x00", item) if atoms[int(i)].startswith("<a")]
+        if links:
+            out.append("[tiếng Trung] " + " ".join(links))
+            stats["links_only"] += 1
+        else:
+            stats["dropped"] += 1
+    t = "; ".join(out) or "[nguồn tiếng Trung, xem bản gốc]"
+    return re.sub(r"\x00(\d+)\x00", lambda m: atoms[int(m.group(1))], t)
+
+
+def strip_cjk_sources(book):
+    stats = collections.Counter()
+
+    def para(m):
+        return "<p>" + clean_source_paragraph(m.group(1), stats) + "</p>" if CJK_RE.search(m.group(1)) else m.group(0)
+
+    for name in book.order:
+        if not CONTENT_RE.search(name):
+            continue
+        s = book.data[name].decode("utf8")
+        t = re.sub(r'(<div class="sources">)(.*?)(</div>)',
+                   lambda m: m.group(1) + re.sub(r"<p>(.*?)</p>", para, m.group(2), flags=re.S) + m.group(3), s, flags=re.S)
+        if t != s:
+            book.data[name] = t.encode("utf8")
+    return dict(stats)
+
+
+def apply_char_map(book, cmap):
+    """Swap characters the device fonts lack. Text nodes only, so tags and URLs stay intact."""
+    rx = re.compile("|".join(re.escape(k) for k in sorted(cmap, key=len, reverse=True)))
+    n = 0
+    for name in book.order:
+        if not (CONTENT_RE.search(name) or name.endswith(".ncx")):
+            continue
+        s = book.data[name].decode("utf8")
+
+        def node(m):
+            nonlocal n
+            t = m.group(1)
+            u, k = rx.subn(lambda x: cmap[x.group(0)], t)
+            if not k:
+                return m.group(0)
+            n += k
+            return ">" + re.sub(r" {2,}", " ", u)
+
+        t = re.sub(r">([^<>]+)(?=<)", node, s)
+        if t != s:
+            book.data[name] = t.encode("utf8")
+    return n
+
+
+def table_to_paragraphs(t):
+    if re.search(r"\b(?:row|col)span=", t) or t.count("<table") > 1:
+        return None
+    rows = [re.findall(r"<t([hd])\b[^>]*>(.*?)</t\1>", r, re.S) for r in re.findall(r"<tr\b[^>]*>(.*?)</tr>", t, re.S)]
+    head = []
+    if rows and all(k == "h" for k, _ in rows[0]):
+        head = [re.sub(r"\s+", " ", c).strip() for _, c in rows[0]]
+        rows = rows[1:]
+    paras = []
+    for r in rows:
+        out = ""
+        for i, (_, c) in enumerate(r):
+            c = re.sub(r"\s+", " ", c).strip()
+            if not c:
+                continue
+            if i < len(head) and head[i]:
+                part = "%s: %s" % (head[i], c)
+            elif i == 0 and head:  # header-less first column is a row label
+                part = "<strong>%s</strong>:" % c
+            else:
+                part = c
+            out += (" " if out.endswith((".", ";", "!", "?", ":")) else "; ") * bool(out) + part
+        if out:
+            paras.append("<p>%s</p>" % out)
+    return "\n".join(paras) or None
+
+
+def tables_to_lists(book):
+    """CrossVi flattens tables and prefixes every cell with "Tab Row N, Cell M:"
+    (ChapterHtmlSlimParser.cpp:641), which drowns the content; write one paragraph per row."""
+    n = 0
+    for name in book.order:
+        if not CONTENT_RE.search(name):
+            continue
+        s = book.data[name].decode("utf8")
+
+        def sub(m):
+            nonlocal n
+            new = table_to_paragraphs(m.group(0))
+            if new is None:
+                return m.group(0)
+            n += 1
+            return new
 
         t = re.sub(r"<table\b.*?</table>", sub, s, flags=re.S)
         if t != s:
@@ -321,6 +484,10 @@ def chapters_from(book, cfg, moved):
 
 
 # ---------------- driver ----------------
+PLAN_KEYS = {"relabel", "drop", "split", "chapters_from", "pdf",
+             "replace_text", "cjk_sources", "char_map", "tables", "strip_fonts"}
+
+
 def load_plan(path_or_dict):
     if path_or_dict is None:
         plan = {}
@@ -329,6 +496,9 @@ def load_plan(path_or_dict):
     else:
         with open(path_or_dict, encoding="utf8") as f:
             plan = json.load(f)
+    unknown = sorted(set(plan) - PLAN_KEYS)
+    if unknown:
+        print("warning: unknown plan key ignored: %s" % ", ".join(unknown), file=sys.stderr)
     # book text is often NFD; compare everything in NFC
     plan["relabel"] = {norm(k): v for k, v in plan.get("relabel", {}).items()}
     plan["drop"] = [norm(d) for d in plan.get("drop", [])]
@@ -343,6 +513,8 @@ def tune(src, out, plan=None, extras=None, log=print):
     from . import epaper
     plan = load_plan(plan)
     extras = extras or epaper.Extras()
+    if plan.get("strip_fonts"):
+        extras = dataclasses.replace(extras, strip_fonts=True)
     if src.lower().endswith(".pdf"):
         from . import pdf
         tmp = posixpath.join(tempfile.mkdtemp(), "from_pdf.epub")
@@ -380,9 +552,17 @@ def tune(src, out, plan=None, extras=None, log=print):
                 ent += 1
     # CrossVi's expat parser stops a chapter at the first undefined entity
     log("entity fix   : %d file" % ent)
+    if plan.get("replace_text"):
+        log("replace text : %s" % replace_text(book, plan["replace_text"]))
+    if plan.get("cjk_sources"):
+        log("cjk sources  : %s" % strip_cjk_sources(book))
+    if plan.get("char_map"):
+        log("char map     : %s" % apply_char_map(book, plan["char_map"]))
     log("css numbers  : %s" % fix_css_numbers(book))
     log("svg unwrap   : %s" % fix_svg(book))
     log("layout tables: %s" % fix_layout_tables(book))
+    if plan.get("tables") == "list":
+        log("table lists  : %s" % tables_to_lists(book))
     for line in epaper.apply(book, extras):
         log(line)
     log("images fixed : %s" % fix_images(book))

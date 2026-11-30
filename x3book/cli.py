@@ -9,7 +9,7 @@ from . import __version__
 def _add_extras(p):
     g = p.add_argument_group("optional clean-ups (ported from epub-to-xtc-converter, off by default)")
     g.add_argument("--epaper", action="store_true", help="enable all four options below")
-    g.add_argument("--strip-fonts", action="store_true", help="remove embedded .ttf/.otf/.woff files (CrossVi never uses them)")
+    g.add_argument("--strip-fonts", action="store_true", help="remove embedded .ttf/.otf/.woff files and @font-face rules (CrossVi never uses them)")
     g.add_argument("--clean-css", action="store_true", help="remove CSS float/position/flex/grid/transform and @font-face")
     g.add_argument("--convert-images", action="store_true", help="GIF/WebP/BMP/TIFF -> baseline grayscale JPEG, fix references")
     g.add_argument("--strip-data-uris", action="store_true", help='replace src="data:..." with "#"')
@@ -31,7 +31,7 @@ def build_parser():
                        description="SRC may be .epub, .pdf (plan needs a \"pdf\" block) or .azw3 (needs the `mobi` package).")
     p.add_argument("src")
     p.add_argument("out")
-    p.add_argument("plan", nargs="?", help="plan JSON: relabel / drop / split / chapters_from / pdf")
+    p.add_argument("plan", nargs="?", help="plan JSON: relabel / drop / split / chapters_from / pdf / replace_text / cjk_sources / char_map / tables / strip_fonts")
     _add_extras(p)
 
     p = sub.add_parser("check", help="report what CrossVi will choke on; exit 1 if there are problems")

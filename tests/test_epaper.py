@@ -2,7 +2,7 @@ import io
 
 from PIL import Image
 
-from conftest import build_epub, img_bytes, quiet, read
+from conftest import build_epub, img_bytes, page, quiet, read
 from x3book.epaper import Extras, clean_css, strip_data_uris
 from x3book.tune import tune
 
@@ -60,3 +60,30 @@ def test_extras_off_by_default(tmp_path):
     tune(src, out, log=quiet)
     data, _ = read(out)
     assert b"float" in data["OEBPS/style.css"]
+
+
+FONT_ITEM = '<item id="f1" href="fonts/a.ttf" media-type="font/ttf"/>'
+FACE = '@font-face {\n  font-family: "X";\n  src: url(%s);\n}\n'
+
+
+def test_strip_fonts_removes_font_face_rules(tmp_path):
+    # a rule left behind points at a deleted file: EPUBCheck RSC-007 / CSS errors
+    body = page("T", '<h1 id="a">A</h1><p>@font-face { stays in text }</p>').replace(
+        "</head>", '<style type="text/css">' + FACE % "fonts/a.ttf" + "h1 { margin: 0 }</style></head>")
+    src = build_epub(tmp_path / "f.epub", chapters={"c.xhtml": body}, css=((FACE % "fonts/a.ttf") * 2 + "p { margin: 0; }\n").encode(),
+                     extra_files={"OEBPS/fonts/a.ttf": b"x" * 10}, extra_manifest=FONT_ITEM)
+    out = str(tmp_path / "o.epub")
+    tune(src, out, extras=Extras(strip_fonts=True), log=quiet)
+    data, _ = read(out)
+    assert data["OEBPS/style.css"] == b"p { margin: 0; }\n"
+    html = data["OEBPS/c.xhtml"].decode()
+    assert "a.ttf" not in html and "h1 { margin: 0 }" in html and "@font-face { stays in text }" in html
+
+
+def test_font_face_kept_without_strip_fonts(tmp_path):
+    src = build_epub(tmp_path / "f.epub", css=(FACE % "fonts/a.ttf").encode(),
+                     extra_files={"OEBPS/fonts/a.ttf": b"x" * 10}, extra_manifest=FONT_ITEM)
+    out = str(tmp_path / "o.epub")
+    tune(src, out, log=quiet)
+    data, names = read(out)
+    assert b"@font-face" in data["OEBPS/style.css"] and "OEBPS/fonts/a.ttf" in names
