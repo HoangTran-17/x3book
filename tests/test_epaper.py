@@ -87,3 +87,33 @@ def test_font_face_kept_without_strip_fonts(tmp_path):
     tune(src, out, log=quiet)
     data, names = read(out)
     assert b"@font-face" in data["OEBPS/style.css"] and "OEBPS/fonts/a.ttf" in names
+
+
+def _encryption(*uris):
+    item = ('  <enc:EncryptedData>\n    <enc:EncryptionMethod Algorithm="http://ns.adobe.com/pdf/enc#RC"/>\n'
+            '    <enc:CipherData>\n      <enc:CipherReference URI="%s"/>\n    </enc:CipherData>\n  </enc:EncryptedData>\n')
+    return ('<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" '
+            'xmlns:enc="http://www.w3.org/2001/04/xmlenc#">\n' + "".join(item % u for u in uris) + '</encryption>').encode()
+
+
+def _tune_encrypted(tmp_path, extras, *uris):
+    src = build_epub(tmp_path / "e.epub", extra_manifest=FONT_ITEM,
+                     extra_files={"OEBPS/fonts/a.ttf": b"x" * 10, "META-INF/encryption.xml": _encryption(*uris)})
+    out = str(tmp_path / "o.epub")
+    tune(src, out, extras=extras, log=quiet)
+    return read(out)
+
+
+def test_strip_fonts_drops_encryption_xml(tmp_path):
+    _, names = _tune_encrypted(tmp_path, Extras(strip_fonts=True), "OEBPS/fonts/a%2Ettf")
+    assert "META-INF/encryption.xml" not in names
+
+
+def test_strip_fonts_keeps_other_encryption_entries(tmp_path):
+    data, _ = _tune_encrypted(tmp_path, Extras(strip_fonts=True), "OEBPS/fonts/a.ttf", "OEBPS/images/big.jpg")
+    assert data["META-INF/encryption.xml"] == _encryption("OEBPS/images/big.jpg")
+
+
+def test_encryption_xml_untouched_without_strip_fonts(tmp_path):
+    data, _ = _tune_encrypted(tmp_path, Extras(), "OEBPS/fonts/a.ttf")
+    assert data["META-INF/encryption.xml"] == _encryption("OEBPS/fonts/a.ttf")

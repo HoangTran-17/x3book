@@ -10,6 +10,7 @@ CrossVi ignores most CSS, but these cases still cost space or break layout:
 import io
 import posixpath
 import re
+import urllib.parse
 from dataclasses import dataclass, fields
 
 from PIL import Image
@@ -92,12 +93,34 @@ def _drop_manifest_item(book, full):
     book.opf = re.sub(r'\s*<item\b[^>]*\bhref="%s"[^>]*/>' % href, "", book.opf)
 
 
+def _drop_encryption_entries(book, gone):
+    """An <EncryptedData> left behind for a deleted font is an EPUBCheck RSC-007."""
+    name = "META-INF/encryption.xml"
+    if name not in book.data:
+        return
+
+    def keep(m):
+        uri = re.search(r"CipherReference\b[^>]*\bURI\s*=\s*[\"']([^\"']+)[\"']", m.group(0))
+        return "" if uri and urllib.parse.unquote(uri.group(1)) in gone else m.group(0)
+    old = book.data[name].decode("utf8")
+    new = re.sub(r"[ \t]*<((?:\w+:)?)EncryptedData\b.*?</\1EncryptedData>[ \t]*(?:\r?\n)?", keep, old, flags=re.S)
+    if new == old:
+        return
+    # an empty <encryption> is invalid, but keep the file while it still holds other data (EncryptedKey, DRM)
+    if re.search(r"<(?:\w+:)?Encrypted(?:Data|Key)\b", new):
+        book.data[name] = new.encode("utf8")
+    else:
+        book.order.remove(name)
+        del book.data[name]
+
+
 def strip_fonts(book):
     gone = [n for n in book.order if FONT_RE.search(n)]
     for n in gone:
         book.order.remove(n)
         del book.data[n]
         _drop_manifest_item(book, n)
+    _drop_encryption_entries(book, set(gone))
     # a rule left behind would point at a deleted file
     for name in book.order:
         if name.lower().endswith(".css"):
