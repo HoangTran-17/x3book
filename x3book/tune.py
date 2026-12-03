@@ -29,6 +29,7 @@ file and a meaningful label. Progressive JPEG decodes at 1/8 resolution
 import collections
 import copy
 import dataclasses
+import hashlib
 import html
 import io
 import json
@@ -37,6 +38,8 @@ import posixpath
 import re
 import sys
 import tempfile
+import uuid
+from urllib.parse import unquote
 
 from lxml import etree
 from PIL import Image
@@ -132,12 +135,116 @@ IMG_TAG_RE = re.compile(r"""<img\b(?:[^>"']|"[^"]*"|'[^']*')*>""", re.I)
 EMPTY_TITLE_RE = re.compile(r"<title\s*(?:/>|>\s*</title>)", re.I)
 HTML5_DOCTYPE_RE = re.compile(r"<!DOCTYPE\s+html\s*>\s*", re.I)
 W3CDTF_RE = re.compile(r"\d{4}(-\d\d(-\d\d(T\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d))?)?)?")
+MARKUP_RE = re.compile(r"""<!--.*?-->|<!\[CDATA\[.*?\]\]>|<(/?)([A-Za-z][\w:.-]*)((?:[^>"']|"[^"]*"|'[^']*')*?)(/?)>""", re.S)
+VOID_TAGS = {"br", "hr", "img", "input", "meta", "link", "col", "area", "base", "param"}
+BLOCK_ONLY = {"body", "blockquote"}  # XHTML 1.1 allows only block elements directly inside these
+HR_TAG_RE = re.compile(r"""<hr\b(?:[^>"']|"[^"]*"|'[^']*')*>""", re.I)
+HR_ATTR_RE = re.compile(r"""\s+(size|width)\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.I)
+ID_ATTR_RE = re.compile(r'(?<![\w:.-])id="([^"]*)"')
+VALID_ID_RE = re.compile(r"[^\W\d][\w.\-]*")
+HREF_FRAG_RE = re.compile(r'\b(href|src)="([^"#]*)#([^"]+)"')
+
+
+def wrap_block_imgs(s):
+    """<img> placed straight in <body> / <blockquote> -> <div><img/></div> (layout is the same: an image alone on its line)."""
+    out, pos, n, stack = [], 0, 0, []
+    for m in MARKUP_RE.finditer(s):
+        if m.group(2) is None:
+            continue
+        name, closing, selfclosed = m.group(2).lower(), m.group(1) == "/", m.group(4) == "/"
+        if name in VOID_TAGS:  # also swallows a stray </img>
+            if name == "img" and not closing and stack and stack[-1] in BLOCK_ONLY:
+                end = m.end()
+                if not selfclosed:
+                    c = re.compile(r"</img\s*>", re.I).match(s, end)
+                    end = c.end() if c else end
+                out += [s[pos:m.start()], "<div>", s[m.start():end], "</div>"]
+                pos, n = end, n + 1
+            continue
+        if closing:
+            if name in stack:
+                del stack[len(stack) - 1 - stack[::-1].index(name):]
+        elif not selfclosed:
+            stack.append(name)
+    return "".join(out) + s[pos:], n
+
+
+def hr_attrs_to_css(s):
+    """<hr size= width=> are not valid XHTML 1.1: move them to an inline style."""
+    def tag(m):
+        css = []
+
+        def take(a):
+            k, v = a.group(1).lower(), (a.group(2) if a.group(2) is not None else a.group(3)).strip()
+            if re.fullmatch(r"\d+%?", v):
+                css.append("%s:%s" % ("width" if k == "width" else "height", v if v.endswith("%") else v + "px"))
+            return ""
+
+        t = HR_ATTR_RE.sub(take, m.group(0))
+        if not css:
+            return t
+        st = re.search(r'\sstyle\s*=\s*"([^"]*)"', t)
+        if st:
+            return t[:st.start(1)] + st.group(1).rstrip("; ") + ";" + ";".join(css) + t[st.end(1):]
+        return re.sub(r"\s*(/?>)$", lambda e: ' style="%s"%s' % (";".join(css), e.group(1)), t)
+    return HR_TAG_RE.sub(tag, s)
+
+
+def fix_numeric_ids(book):
+    """An id must be an XML name (no leading digit): rename it, and every href that points at it."""
+    renamed = {}
+    for name in book.order:
+        if CONTENT_RE.search(name):
+            taken = set(ID_ATTR_RE.findall(book.data[name].decode("utf8")))
+            for v in sorted(taken):
+                if not VALID_ID_RE.fullmatch(v):
+                    new = "id-" + re.sub(r"[^\w.\-]", "_", v)
+                    while new in taken:
+                        new += "_"
+                    taken.add(new)
+                    renamed[(name, v)] = new
+    if not renamed:
+        return 0
+    for name in book.order:
+        is_opf = name == book.opf_path
+        if not (is_opf or CONTENT_RE.search(name) or name.endswith(".ncx")):
+            continue
+        s = book.opf if is_opf else book.data[name].decode("utf8")
+        t = s
+        if CONTENT_RE.search(name):
+            t = ID_ATTR_RE.sub(lambda m: 'id="%s"' % renamed.get((name, m.group(1)), m.group(1)), t)
+
+        def sub(m):
+            target = book.full(m.group(2), name) if m.group(2) else name
+            new = renamed.get((target, unquote(html.unescape(m.group(3)))))
+            return m.group(0) if new is None else '%s="%s#%s"' % (m.group(1), m.group(2), new)
+        t = HREF_FRAG_RE.sub(sub, t)
+        if is_opf:
+            book.opf = t
+        elif t != s:
+            book.data[name] = t.encode("utf8")
+    return len({k[0] for k in renamed})
+
+
+def pin_mobi_uuid(book, azw3_path):
+    """mobi.extract writes a random UUID identifier on every run, and the reader treats a changed UUID as a new
+    book (reading position lost). Derive it from the md5 of the source .azw3 so a rebuild keeps it."""
+    h = hashlib.md5()
+    with open(azw3_path, "rb") as f:
+        for c in iter(lambda: f.read(1 << 20), b""):
+            h.update(c)
+    pinned = "urn:uuid:" + str(uuid.uuid5(uuid.NAMESPACE_URL, "x3book:azw3:" + h.hexdigest()))
+    opf, k = re.subn(r'(<dc:identifier[^>]*scheme="UUID"[^>]*>)[^<]*(</dc:identifier>)',
+                     lambda m: m.group(1) + pinned + m.group(2), book.opf, flags=re.I)
+    book.opf = opf
+    return k
 
 
 def fix_validity(book):
     """EPUBCheck errors that the source book already has and that need no change to the reading text:
     empty <title> (-> dc:title), <img> without alt (-> alt=""), HTML5 DOCTYPE in an EPUB 2 package,
-    a dc:date that is not W3CDTF (dropped), an empty <tours> element (dropped).
+    a dc:date that is not W3CDTF (dropped), an empty <tours> element (dropped), <img> directly in <body>
+    (wrapped in <div>), <hr size= width=> (-> inline style), an id that starts with a digit (renamed with its links).
     Returns the number of edited files (the OPF counts as one)."""
     n = 0
     m = re.search(r"<dc:title\b[^>]*>([^<]*)</dc:title>", book.opf)
@@ -154,6 +261,8 @@ def fix_validity(book):
                            else re.sub(r"\s*(/?>)$", r' alt=""\1', m.group(0)), t)
         if epub2:
             t = HTML5_DOCTYPE_RE.sub("", t)
+        t = wrap_block_imgs(t)[0]
+        t = hr_attrs_to_css(t)
         if t != s:
             book.data[name] = t.encode("utf8")
             n += 1
@@ -165,7 +274,7 @@ def fix_validity(book):
     if opf != book.opf:
         book.opf = opf
         n += 1
-    return n
+    return n + fix_numeric_ids(book)
 
 
 # ---------------- opt-in plan edits ----------------
@@ -562,15 +671,19 @@ def tune(src, out, plan=None, extras=None, log=print):
         tmp = posixpath.join(tempfile.mkdtemp(), "from_pdf.epub")
         log("pdf -> epub  : files %d, toc %d, images %d" % pdf.convert(src, plan["pdf"], tmp))
         src = tmp
+    azw3 = None
     if src.lower().endswith(".azw3"):
         try:
             import mobi  # KindleUnpack wrapper; KF8 (azw3) without DRM unpacks to a plain EPUB
         except ImportError:
             raise SystemExit("azw3 needs the `mobi` package (pip install mobi), or use Calibre: x3book convert")
+        azw3 = src
         _, src = mobi.extract(src)
         if not src.lower().endswith(".epub"):
             raise SystemExit("azw3 did not unpack to an EPUB: " + src)
     book = Book(src)
+    if azw3:
+        log("azw3 uuid    : %s" % pin_mobi_uuid(book, azw3))
     moved = {}
     by_file = {}
     for sp in plan.get("split", []):
