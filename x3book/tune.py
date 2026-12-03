@@ -5,6 +5,8 @@ Always applied:
     baseline JPEG q85 / grayscale PNG (same file name, so no href changes)
   - SVG-wrapped images -> <img>, "svg" dropped from OPF properties
   - HTML-only entities -> numeric, text-free layout tables -> <div>, CSS "1.05e +3pt" -> plain
+  - source-book EPUBCheck errors with no effect on the text: empty <title>, <img> without alt,
+    HTML5 DOCTYPE in EPUB 2, non-W3CDTF dc:date, empty <tours>
   - archive rewritten with "mimetype" first and stored (EPUB OCF)
 
 Plan (all keys optional), paths are relative to the OPF directory:
@@ -123,6 +125,46 @@ def fix_layout_tables(book):
         t = re.sub(r"<table\b.*?</table>", sub, s, flags=re.S)
         if t != s:
             book.data[name] = t.encode("utf8")
+    return n
+
+
+IMG_TAG_RE = re.compile(r"""<img\b(?:[^>"']|"[^"]*"|'[^']*')*>""", re.I)
+EMPTY_TITLE_RE = re.compile(r"<title\s*(?:/>|>\s*</title>)", re.I)
+HTML5_DOCTYPE_RE = re.compile(r"<!DOCTYPE\s+html\s*>\s*", re.I)
+W3CDTF_RE = re.compile(r"\d{4}(-\d\d(-\d\d(T\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d))?)?)?")
+
+
+def fix_validity(book):
+    """EPUBCheck errors that the source book already has and that need no change to the reading text:
+    empty <title> (-> dc:title), <img> without alt (-> alt=""), HTML5 DOCTYPE in an EPUB 2 package,
+    a dc:date that is not W3CDTF (dropped), an empty <tours> element (dropped).
+    Returns the number of edited files (the OPF counts as one)."""
+    n = 0
+    m = re.search(r"<dc:title\b[^>]*>([^<]*)</dc:title>", book.opf)
+    title = m.group(1).strip() if m else ""
+    epub2 = bool(re.search(r'<package\b[^>]*\bversion="2', book.opf))
+    for name in book.order:
+        if not CONTENT_RE.search(name):
+            continue
+        s = book.data[name].decode("utf8")
+        t = s
+        if title:
+            t = EMPTY_TITLE_RE.sub("<title>" + title + "</title>", t)
+        t = IMG_TAG_RE.sub(lambda m: m.group(0) if re.search(r"\salt\s*=", m.group(0), re.I)
+                           else re.sub(r"\s*(/?>)$", r' alt=""\1', m.group(0)), t)
+        if epub2:
+            t = HTML5_DOCTYPE_RE.sub("", t)
+        if t != s:
+            book.data[name] = t.encode("utf8")
+            n += 1
+
+    def keep_valid_date(m):
+        return m.group(0) if W3CDTF_RE.fullmatch(m.group(1).strip()) else ""
+    opf = re.sub(r"<dc:date\b[^>]*>([^<]*)</dc:date>[ \t]*", keep_valid_date, book.opf)
+    opf = re.sub(r"\s*<tours\s*(?:/>|>\s*</tours>)", "", opf)
+    if opf != book.opf:
+        book.opf = opf
+        n += 1
     return n
 
 
@@ -561,6 +603,7 @@ def tune(src, out, plan=None, extras=None, log=print):
     log("css numbers  : %s" % fix_css_numbers(book))
     log("svg unwrap   : %s" % fix_svg(book))
     log("layout tables: %s" % fix_layout_tables(book))
+    log("validity fix : %s" % fix_validity(book))
     if plan.get("tables") == "list":
         log("table lists  : %s" % tables_to_lists(book))
     for line in epaper.apply(book, extras):

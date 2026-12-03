@@ -174,3 +174,66 @@ def test_unknown_plan_key_warns_on_stderr(epub, tmp_path, capsys):
 def test_known_plan_keys_do_not_warn(epub, tmp_path, capsys):
     tune(epub, str(tmp_path / "o.epub"), {"drop": ["Delta"], "tables": "list"}, log=quiet)
     assert capsys.readouterr().err == ""
+
+
+# ---- EPUBCheck errors that exist in the source book and need no change to the reading text ----
+def with_opf(src, edit):
+    """Rewrite the OPF of a test book (build_epub always writes a 2.0 package)."""
+    data, _ = read(src)
+    data["OEBPS/content.opf"] = edit(data["OEBPS/content.opf"].decode()).encode()
+    with zipfile.ZipFile(src, "w") as z:
+        z.writestr("mimetype", data["mimetype"], compress_type=zipfile.ZIP_STORED)
+        for n, d in data.items():
+            if n != "mimetype":
+                z.writestr(n, d)
+    return src
+
+
+def test_empty_title_gets_the_book_title(tmp_path):
+    html = tuned(tmp_path, "<p>Body &amp; text.</p>", {})["OEBPS/c.xhtml"].decode()
+    assert "<title>T</title>" in html  # a filled title is left alone
+    src = build_epub(tmp_path / "e.epub", chapters={"c.xhtml": page("", '<h1 id="a">A</h1><p>Body.</p>').replace(
+        "<title></title>", "<title/>"), "d.xhtml": page("", "<p>Two.</p>")})
+    out = str(tmp_path / "o.epub")
+    tune(src, out, log=quiet)
+    data, _ = read(out)
+    for name in ("OEBPS/c.xhtml", "OEBPS/d.xhtml"):
+        assert "<title>Test</title>" in data[name].decode()  # dc:title of the OPF
+    assert b"<p>Body.</p>" in data["OEBPS/c.xhtml"] and b"<p>Two.</p>" in data["OEBPS/d.xhtml"]
+
+
+def test_img_without_alt_gets_empty_alt(tmp_path):
+    body = ('<p><img src="images/big.jpg"/></p><p><img class="x" src="images/big.jpg" alt="Photo &gt; 1"></img></p>'
+            '<p><img src="images/big.jpg" ALT=""/></p><p><img alt="Image" src="images/big.jpg" /></p>')
+    html = tuned(tmp_path, body, {})["OEBPS/c.xhtml"].decode()
+    assert '<img src="images/big.jpg" alt=""/>' in html
+    assert 'alt="Photo &gt; 1"' in html and html.count('alt=""') == 1 and 'ALT=""' in html and 'alt="Image"' in html
+    assert html.count("<img") == 4
+
+
+def test_epub2_html5_doctype_is_dropped_but_epub3_keeps_it(tmp_path):
+    page_html = page("T", '<h1 id="a">A</h1>').replace("<html", "<!DOCTYPE html>\n<html", 1)
+    src = build_epub(tmp_path / "in.epub", chapters={"c.xhtml": page_html})
+    out = str(tmp_path / "out.epub")
+    tune(src, out, log=quiet)
+    assert b"<!DOCTYPE" not in read(out)[0]["OEBPS/c.xhtml"]
+    v3 = with_opf(build_epub(tmp_path / "v3.epub", chapters={"c.xhtml": page_html}),
+                  lambda o: o.replace('version="2.0"', 'version="3.0"'))
+    tune(v3, out, log=quiet)
+    assert b"<!DOCTYPE html>" in read(out)[0]["OEBPS/c.xhtml"]
+
+
+def test_invalid_opf_date_and_empty_tours_are_dropped(tmp_path):
+    def edit(opf):
+        opf = opf.replace("</metadata>", '<dc:date opf:event="publication">0101-01-01 00:00:00+00:00</dc:date></metadata>')
+        return opf.replace("</package>", "<tours>\n</tours></package>")
+    src = with_opf(build_epub(tmp_path / "in.epub"), edit)
+    out = str(tmp_path / "out.epub")
+    tune(src, out, log=quiet)
+    opf = read(out)[0]["OEBPS/content.opf"].decode()
+    assert "<dc:date" not in opf and "<tours" not in opf
+    good = with_opf(build_epub(tmp_path / "g.epub"), lambda o: o.replace(
+        "</metadata>", "<dc:date>2020-08-10T17:00:00+00:00</dc:date><dc:date>1999</dc:date></metadata>"))
+    tune(good, out, log=quiet)
+    opf = read(out)[0]["OEBPS/content.opf"].decode()
+    assert opf.count("<dc:date>") == 2  # valid W3CDTF dates stay
