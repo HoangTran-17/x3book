@@ -79,8 +79,22 @@ def test_valid_ids_are_untouched(tmp_path):
     assert 'id="a-1.b_c"' in c and 'id="_x"' in c and "id-" not in c
 
 
-def fake_mobi(monkeypatch, tmp_path):
-    """mobi.extract stand-in: unpacks to an EPUB whose UUID identifier is new on every call, like the real one."""
+FONT = b"\x00\x01\x00\x00" + bytes(range(256)) * 8  # longer than the 1024 obfuscated bytes
+ENCRYPTION = ('<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" '
+              'xmlns:enc="http://www.w3.org/2001/04/xmlenc#"><enc:EncryptedData>'
+              '<enc:EncryptionMethod Algorithm="http://ns.adobe.com/pdf/enc#RC"/><enc:CipherData>'
+              '<enc:CipherReference URI="OEBPS/Fonts/f.ttf"/></enc:CipherData></enc:EncryptedData></encryption>')
+
+
+def adobe_xor(data, uid):
+    """Adobe font obfuscation as KindleUnpack writes it: XOR the first 1024 bytes with the 16 UUID bytes."""
+    key = bytes.fromhex(re.sub(r"[^0-9a-fA-F]", "", uid.split(":")[-1]))
+    return bytes(b ^ key[i % 16] for i, b in enumerate(data[:1024])) + data[1024:]
+
+
+def fake_mobi(monkeypatch, tmp_path, font=False):
+    """mobi.extract stand-in: unpacks to an EPUB whose UUID identifier is new on every call, like the real one;
+    with font=True it also holds a font obfuscated with that UUID."""
     calls = []
 
     def extract(path):
@@ -88,13 +102,17 @@ def fake_mobi(monkeypatch, tmp_path):
         epub = str(tmp_path / ("unpack%d.epub" % len(calls)))
         build_epub(epub)
         data, _ = read(epub)
+        uid = "%032x" % (len(calls) * 7919)
         opf = data["OEBPS/content.opf"].decode().replace(
-            "</metadata>", '<dc:identifier opf:scheme="UUID">urn:uuid:%032x</dc:identifier></metadata>' % (len(calls) * 7919))
+            "</metadata>", '<dc:identifier opf:scheme="UUID">urn:uuid:%s</dc:identifier></metadata>' % uid)
         with zipfile.ZipFile(epub, "w") as z:
             z.writestr("mimetype", data["mimetype"], compress_type=zipfile.ZIP_STORED)
             for n, d in data.items():
                 if n != "mimetype":
                     z.writestr(n, opf.encode() if n == "OEBPS/content.opf" else d)
+            if font:
+                z.writestr("META-INF/encryption.xml", ENCRYPTION)
+                z.writestr("OEBPS/Fonts/f.ttf", adobe_xor(FONT, uid))
         return str(tmp_path), epub
 
     monkeypatch.setitem(sys.modules, "mobi", types.SimpleNamespace(extract=extract))
@@ -118,3 +136,30 @@ def test_azw3_uuid_is_pinned_to_the_source_file(tmp_path, monkeypatch):
     assert outs[0] == outs[1]  # same source, two builds, same identifier
     assert outs[0] != outs[2]  # another book gets another one
     assert outs[0][0] == "urn:test" and re.fullmatch(r"urn:uuid:[0-9a-f-]{36}", outs[0][1])  # only the UUID one is replaced
+
+
+def test_azw3_font_is_obfuscated_with_the_pinned_uuid(tmp_path, monkeypatch):
+    # The font key is the UUID, so a font left with mobi.extract's random key changed every build and no longer
+    # decoded with the pinned UUID in the OPF.
+    fake_mobi(monkeypatch, tmp_path, font=True)
+    src = tmp_path / "a.azw3"
+    src.write_bytes(b"book A")
+    fonts = []
+    for i in range(2):
+        out = str(tmp_path / ("out%d.epub" % i))
+        tune(str(src), out, log=quiet)
+        fonts.append(read(out)[0]["OEBPS/Fonts/f.ttf"])
+        assert adobe_xor(fonts[-1], identifier(out)[-1]) == FONT
+    assert fonts[0] == fonts[1]
+
+
+def test_rebuild_at_another_time_gives_the_same_bytes(tmp_path, monkeypatch):
+    import time
+    src = build_epub(tmp_path / "in.epub")
+    outs = []
+    for i, t in enumerate((1.7e9, 1.8e9)):  # zip entry times would differ between these two builds
+        monkeypatch.setattr(time, "time", lambda t=t: t)
+        out = tmp_path / ("out%d.epub" % i)
+        tune(src, str(out), log=quiet)
+        outs.append(out.read_bytes())
+    assert outs[0] == outs[1]

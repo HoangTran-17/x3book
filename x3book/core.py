@@ -77,7 +77,10 @@ class Book:
             z.writestr(zipfile.ZipInfo("mimetype"), self.data["mimetype"], compress_type=zipfile.ZIP_STORED)
             for n in self.order:
                 if n != "mimetype":
-                    z.writestr(n, self.data[n], compress_type=zipfile.ZIP_DEFLATED)
+                    # fixed entry time (ZipInfo default 1980-01-01): the same book rebuilds to the same bytes
+                    zi = zipfile.ZipInfo(n)
+                    zi.external_attr = 0o600 << 16  # what writestr(name) set before
+                    z.writestr(zi, self.data[n], compress_type=zipfile.ZIP_DEFLATED)
 
 
 def html_entities_to_numeric(b):

@@ -234,10 +234,39 @@ def pin_mobi_uuid(book, azw3_path):
         for c in iter(lambda: f.read(1 << 20), b""):
             h.update(c)
     pinned = "urn:uuid:" + str(uuid.uuid5(uuid.NAMESPACE_URL, "x3book:azw3:" + h.hexdigest()))
-    opf, k = re.subn(r'(<dc:identifier[^>]*scheme="UUID"[^>]*>)[^<]*(</dc:identifier>)',
-                     lambda m: m.group(1) + pinned + m.group(2), book.opf, flags=re.I)
+    uid_re = r'(<dc:identifier[^>]*scheme="UUID"[^>]*>)([^<]*)(</dc:identifier>)'
+    m = re.search(uid_re, book.opf, flags=re.I)
+    if m:
+        rekey_adobe_fonts(book, m.group(2), pinned)
+    opf, k = re.subn(uid_re, lambda m: m.group(1) + pinned + m.group(3), book.opf, flags=re.I)
     book.opf = opf
     return k
+
+
+def _adobe_key(uid):
+    hexd = re.sub(r"[^0-9a-fA-F]", "", uid.strip().split(":")[-1])
+    return bytes.fromhex((hexd + hexd)[:32])
+
+
+def rekey_adobe_fonts(book, old_uid, new_uid):
+    """Fonts under the Adobe algorithm in META-INF/encryption.xml are XORed (first 1024 bytes) with the UUID
+    identifier, so changing that UUID must re-obfuscate them, or readers decode garbage."""
+    enc = book.data.get("META-INF/encryption.xml")
+    if not enc:
+        return 0
+    old, new = _adobe_key(old_uid), _adobe_key(new_uid)
+    n = 0
+    for m in re.finditer(r"<((?:\w+:)?)EncryptedData\b.*?</\1EncryptedData>", enc.decode("utf8"), flags=re.S):
+        block = m.group(0)
+        if "http://ns.adobe.com/pdf/enc#RC" not in block:
+            continue
+        uri = re.search(r'CipherReference\s+URI="([^"]+)"', block)
+        name = uri and unquote(uri.group(1))
+        if name in book.data:
+            d = book.data[name]
+            book.data[name] = bytes(b ^ old[i % 16] ^ new[i % 16] for i, b in enumerate(d[:1024])) + d[1024:]
+            n += 1
+    return n
 
 
 def fix_validity(book):
